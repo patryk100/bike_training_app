@@ -15,8 +15,10 @@ export interface PeakPowerCurve {
 
 export interface TrainingLoadMetrics {
   power3s: number | null;
+  avgPower: number | null;
   wkg: number | null;
   np: number | null;
+  vi: number | null;
   intensityFactor: number | null;
   tss: number;
   kilojoules: number;
@@ -35,8 +37,10 @@ const ZONE_DEFS: Omit<ZoneBucket, 'seconds'>[] = [
 export function createEmptyAnalytics(): TrainingLoadMetrics {
   return {
     power3s: null,
+    avgPower: null,
     wkg: null,
     np: null,
+    vi: null,
     intensityFactor: null,
     tss: 0,
     kilojoules: 0,
@@ -51,14 +55,20 @@ export function createEmptyAnalytics(): TrainingLoadMetrics {
 }
 
 /**
- * Stateful real-time cycling analytics tracker:
+ * Wall-clock 1-Hz bucketed cycling analytics tracker.
+ * Immune to variable BLE notification rates (e.g. 2–4 Hz FTMS packets):
  * - 3s rolling power & W/kg
- * - Coggan Normalized Power (NP), IF, TSS, kJ
+ * - Coggan 30s Normalized Power (NP), VI, IF, TSS, kJ
  * - Time-in-Zone (Z1–Z5)
- * - Session Peak Power Curve (5s, 1m, 5m, 20m)
+ * - Session Peak Power Curve (exact 5s, 1m, 5m, 20m windows)
  */
 export class CyclingAnalyticsTracker {
-  private powerHistory: number[] = []; // ~1 Hz samples
+  private secHistory: number[] = []; // Strictly 1 entry per elapsed active second
+  private totalPowerSum = 0;
+  private currentBucketSec: number | null = null;
+  private bucketSum = 0;
+  private bucketCount = 0;
+
   private rolling30Sum = 0;
   private npFourthSum = 0;
   private npFourthCount = 0;
@@ -71,9 +81,14 @@ export class CyclingAnalyticsTracker {
     best5m: null,
     best20m: null,
   };
+  private lastMetrics: TrainingLoadMetrics = createEmptyAnalytics();
 
   reset(): void {
-    this.powerHistory = [];
+    this.secHistory = [];
+    this.totalPowerSum = 0;
+    this.currentBucketSec = null;
+    this.bucketSum = 0;
+    this.bucketCount = 0;
     this.rolling30Sum = 0;
     this.npFourthSum = 0;
     this.npFourthCount = 0;
@@ -81,89 +96,136 @@ export class CyclingAnalyticsTracker {
     this.activeSeconds = 0;
     this.zoneSeconds = [0, 0, 0, 0, 0];
     this.peaks = { best5s: null, best1m: null, best5m: null, best20m: null };
+    this.lastMetrics = createEmptyAnalytics();
   }
 
-  private rollingMean(windowSize: number): number | null {
-    const len = this.powerHistory.length;
-    if (len < windowSize) return null;
+  private rollingMean(windowSec: number): number | null {
+    const len = this.secHistory.length;
+    if (len < windowSec) return null;
     let sum = 0;
-    for (let i = len - windowSize; i < len; i++) {
-      sum += this.powerHistory[i];
+    for (let i = len - windowSec; i < len; i++) {
+      sum += this.secHistory[i];
     }
-    return sum / windowSize;
+    return sum / windowSec;
   }
 
-  ingest(powerW: number | null, dtSec: number, ftp: number, weightKg: number): TrainingLoadMetrics {
+  private commitOneSecondSample(p: number): void {
+    this.secHistory.push(p);
+    this.totalPowerSum += p;
+
+    this.rolling30Sum += p;
+    const len = this.secHistory.length;
+    if (len > 30) {
+      this.rolling30Sum -= this.secHistory[len - 31];
+    }
+    if (len >= 30) {
+      const avg30 = this.rolling30Sum / 30;
+      this.npFourthSum += avg30 ** 4;
+      this.npFourthCount += 1;
+    }
+
+    const checkPeak = (key: keyof PeakPowerCurve, win: number) => {
+      const m = this.rollingMean(win);
+      if (m !== null && (this.peaks[key] === null || m > this.peaks[key]!)) {
+        this.peaks[key] = Math.round(m);
+      }
+    };
+    checkPeak('best5s', 5);
+    checkPeak('best1m', 60);
+    checkPeak('best5m', 300);
+    checkPeak('best20m', 1200);
+  }
+
+  ingest(
+    powerW: number | null,
+    dtSec: number,
+    ftp: number,
+    weightKg: number,
+    nowMs = Date.now()
+  ): TrainingLoadMetrics {
     const safeDt = dtSec > 0 && dtSec < 10 ? dtSec : 1;
 
     if (powerW !== null && Number.isFinite(powerW)) {
       const p = Math.max(0, powerW);
-      this.powerHistory.push(p);
 
-      // Energy & active time
+      // Continuous work (J), active duration, and time-in-zone
       this.totalWorkJoules += p * safeDt;
       if (p > 5) {
         this.activeSeconds += safeDt;
       }
 
-      // Time-in-Zone
       const ratio = ftp > 0 ? p / ftp : 0;
       const zIdx =
         ratio < 0.55 ? 0 : ratio < 0.75 ? 1 : ratio < 0.9 ? 2 : ratio < 1.05 ? 3 : 4;
       this.zoneSeconds[zIdx] += safeDt;
 
-      // 30s rolling average for Normalized Power (NP)
-      this.rolling30Sum += p;
-      const len = this.powerHistory.length;
-      if (len > 30) {
-        this.rolling30Sum -= this.powerHistory[len - 31];
-      }
-      if (len >= 30) {
-        const avg30 = this.rolling30Sum / 30;
-        this.npFourthSum += avg30 ** 4;
-        this.npFourthCount += 1;
-      }
-
-      // Peak Power Curve (5s, 1m, 5m, 20m)
-      const checkPeak = (key: keyof PeakPowerCurve, win: number) => {
-        const m = this.rollingMean(win);
-        if (m !== null && (this.peaks[key] === null || m > this.peaks[key]!)) {
-          this.peaks[key] = Math.round(m);
+      // 1-Hz wall-clock bucketing for rolling windows & peak power curve
+      const wallSec = Math.floor(nowMs / 1000);
+      if (this.currentBucketSec === null) {
+        this.currentBucketSec = wallSec;
+        this.bucketSum = p;
+        this.bucketCount = 1;
+      } else if (wallSec === this.currentBucketSec) {
+        this.bucketSum += p;
+        this.bucketCount += 1;
+      } else {
+        const finalizedAvg = this.bucketSum / Math.max(1, this.bucketCount);
+        const gap = Math.min(5, Math.max(1, wallSec - this.currentBucketSec));
+        for (let g = 0; g < gap; g++) {
+          this.commitOneSecondSample(finalizedAvg);
         }
-      };
-      checkPeak('best5s', 5);
-      checkPeak('best1m', 60);
-      checkPeak('best5m', 300);
-      checkPeak('best20m', 1200);
+        this.currentBucketSec = wallSec;
+        this.bucketSum = p;
+        this.bucketCount = 1;
+      }
     }
 
-    const len = this.powerHistory.length;
-    let power3s: number | null = null;
-    if (len > 0) {
-      const n = Math.min(3, len);
-      let s = 0;
-      for (let i = len - n; i < len; i++) s += this.powerHistory[i];
-      power3s = s / n;
+    // Live 3s rolling power includes current in-flight second + previous 2 finalized seconds
+    const liveCurrentSec =
+      this.bucketCount > 0 ? this.bucketSum / this.bucketCount : null;
+    const histLen = this.secHistory.length;
+    let power3s: number | null = liveCurrentSec;
+    if (liveCurrentSec !== null && histLen > 0) {
+      const take = Math.min(2, histLen);
+      let sum = liveCurrentSec;
+      for (let i = histLen - take; i < histLen; i++) {
+        sum += this.secHistory[i];
+      }
+      power3s = sum / (1 + take);
     }
 
     const wkg = power3s !== null && weightKg > 0 ? power3s / weightKg : null;
+    const avgPower =
+      histLen > 0
+        ? this.totalPowerSum / histLen
+        : liveCurrentSec;
     const np =
       this.npFourthCount > 0 ? Math.pow(this.npFourthSum / this.npFourthCount, 0.25) : null;
+    const vi = np !== null && avgPower !== null && avgPower > 10 ? np / avgPower : null;
     const intensityFactor = np !== null && ftp > 0 ? np / ftp : null;
     const tss =
       np !== null && intensityFactor !== null && ftp > 0
         ? ((this.activeSeconds * np * intensityFactor) / (ftp * 3600)) * 100
         : 0;
 
-    return {
+    this.lastMetrics = {
       power3s,
+      avgPower,
       wkg,
       np,
+      vi,
       intensityFactor,
       tss,
       kilojoules: this.totalWorkJoules / 1000,
       zones: ZONE_DEFS.map((z, i) => ({ ...z, seconds: this.zoneSeconds[i] })),
       peaks: { ...this.peaks },
     };
+    return this.lastMetrics;
+  }
+
+  notifyPaused(): void {
+    this.currentBucketSec = null;
+    this.bucketSum = 0;
+    this.bucketCount = 0;
   }
 }

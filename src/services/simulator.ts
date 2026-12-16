@@ -1,8 +1,9 @@
 import type { PartialTelemetry } from '../types/telemetry';
+import { solveSteadySpeedKmh } from './speedPhysics';
 
 /**
  * Realistic smart-trainer telemetry simulator (1 Hz)
- * Cycles through warmup, sweet-spot intervals, sprint surges, and recovery.
+ * Responds dynamically to ERG target watts, virtual gear (1..24), and simulated course grade.
  */
 export class TelemetrySimulator {
   private timer: number | null = null;
@@ -11,10 +12,20 @@ export class TelemetrySimulator {
   private currentSpeed = 28;
   private ergTargetWatts: number | null = null;
   private ergTargetCadence: number | null = null;
+  private virtualGear = 12;
+  private simGradePercent = 0;
 
   setErgTarget(watts: number | null, cadence: number | null = null): void {
     this.ergTargetWatts = watts;
     this.ergTargetCadence = cadence;
+  }
+
+  setVirtualGear(gear: number): void {
+    this.virtualGear = Math.max(1, Math.min(24, Math.round(gear)));
+  }
+
+  setSimGrade(gradePercent: number): void {
+    this.simGradePercent = gradePercent;
   }
 
   start(onTelemetry: (data: PartialTelemetry) => void): void {
@@ -25,7 +36,6 @@ export class TelemetrySimulator {
 
     const emit = () => {
       const t = this.tick++;
-      // 90-second structured interval cycle
       const phase = t % 90;
 
       let targetPower = 185;
@@ -34,36 +44,37 @@ export class TelemetrySimulator {
       if (this.ergTargetWatts !== null) {
         targetPower = this.ergTargetWatts;
         targetCadence = this.ergTargetCadence ?? 90;
-      } else if (phase < 20) {
-        // Endurance base
-        targetPower = 185 + Math.sin(t * 0.25) * 12;
-        targetCadence = 86 + Math.sin(t * 0.18) * 3;
-      } else if (phase < 45) {
-        // Sweet-spot climb
-        targetPower = 265 + Math.sin(t * 0.35) * 18;
-        targetCadence = 92 + Math.cos(t * 0.22) * 4;
-      } else if (phase < 58) {
-        // VO2 / Sprint surge
-        targetPower = 385 + Math.sin(t * 0.6) * 35;
-        targetCadence = 104 + Math.sin(t * 0.4) * 5;
       } else {
-        // Recovery spin
-        targetPower = 140 + Math.sin(t * 0.2) * 10;
-        targetCadence = 80 + Math.cos(t * 0.15) * 3;
+        if (phase < 20) {
+          targetPower = 185 + Math.sin(t * 0.25) * 10;
+          targetCadence = 88 + Math.sin(t * 0.18) * 3;
+        } else if (phase < 45) {
+          targetPower = 240 + Math.sin(t * 0.35) * 15;
+          targetCadence = 91 + Math.cos(t * 0.22) * 3;
+        } else if (phase < 58) {
+          targetPower = 330 + Math.sin(t * 0.6) * 25;
+          targetCadence = 98 + Math.sin(t * 0.4) * 4;
+        } else {
+          targetPower = 150 + Math.sin(t * 0.2) * 10;
+          targetCadence = 82 + Math.cos(t * 0.15) * 3;
+        }
+        // Apply virtual gear effect (Gear 1 = ~45W light spin, Gear 12 = neutral, Gear 24 = heavy push)
+        const gearScale = 0.25 + ((this.virtualGear - 1) / 23) * 1.5;
+        targetPower = Math.max(25, targetPower * gearScale);
       }
 
       const noise = () => (Math.random() - 0.5) * 2;
-      const power = Math.max(0, Math.round(targetPower + noise() * 9));
-      const cadence = Math.max(0, Math.round((targetCadence + noise() * 1.8) * 10) / 10);
+      const power = Math.max(0, Math.round(targetPower + noise() * 5));
+      const cadence = Math.max(0, Math.round((targetCadence + noise() * 1.6) * 10) / 10);
 
       // Heart rate lags behind power output realistically
       const targetHr = 98 + power * 0.23;
-      this.currentHr += (targetHr - this.currentHr) * 0.06 + noise() * 0.6;
+      this.currentHr += (targetHr - this.currentHr) * 0.06 + noise() * 0.5;
       const heartRate = Math.round(Math.min(198, Math.max(60, this.currentHr)));
 
-      // Speed correlates with power (cube-root aero drag approximation)
-      const targetSpeed = 12 + Math.cbrt(power) * 4.1;
-      this.currentSpeed += (targetSpeed - this.currentSpeed) * 0.15;
+      // Speed uses Newtonian power/grade physics
+      const targetSpeed = solveSteadySpeedKmh(power, this.simGradePercent, 75);
+      this.currentSpeed += (targetSpeed - this.currentSpeed) * 0.22;
       const speed = Math.round(this.currentSpeed * 10) / 10;
 
       onTelemetry({

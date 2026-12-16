@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Bluetooth,
@@ -11,19 +11,29 @@ import {
   Gamepad2,
   Gauge,
   Heart,
+  HelpCircle,
   Mountain,
   Pause,
   Play,
   Radio,
   RotateCw,
   Route,
+  SkipForward,
   Trash2,
   Zap,
 } from 'lucide-react';
 import { AnalyticsPanels } from './components/AnalyticsPanels';
+import { HelpDialog } from './components/HelpDialog';
+import { ImlpRaceTab } from './components/ImlpRaceTab';
 import { StatPanel } from './components/StatPanel';
 import { TimeSeriesPanel } from './components/TimeSeriesPanel';
 import { useTelemetryStream } from './hooks/useTelemetryStream';
+import {
+  BUILTIN_COURSES,
+  getCourseStateAtDistance,
+  type CourseProfile,
+} from './services/imlpCourses';
+import type { ExportFormat } from './services/sessionExport';
 import { WORKOUT_PRESETS, zoneColor } from './services/workouts';
 import type { TimeWindowSeconds } from './types/telemetry';
 
@@ -54,6 +64,7 @@ export function App() {
     virtualGear,
     shiftUp,
     shiftDown,
+    setCourseControlState,
     isPaused,
     setIsPaused,
     isRecording,
@@ -71,6 +82,18 @@ export function App() {
     activeWorkout,
     workoutElapsedSec,
     workoutInfo,
+    ergBiasWatts,
+    nudgeErgBias,
+    skipWorkoutInterval,
+    extendWorkoutInterval,
+    exportFormat,
+    setExportFormat,
+    cockpitToast,
+    totalCarbsG,
+    totalBottles,
+    logCarbs,
+    logBottle,
+    resetFueling,
     startWorkout,
     stopWorkout,
     timeWindow,
@@ -115,6 +138,66 @@ export function App() {
     [ftp]
   );
 
+  const helpDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [showImlp, setShowImlp] = useState(false);
+  const [courses, setCourses] = useState<CourseProfile[]>(BUILTIN_COURSES);
+  const [selectedCourseId, setSelectedCourseId] = useState<string>(BUILTIN_COURSES[0].id);
+  const [courseSimActive, setCourseSimActive] = useState(false);
+  const [courseControlMode, setCourseControlMode] = useState<'sim' | 'erg'>('sim');
+  const [targetRaceIf, setTargetRaceIf] = useState(0.72);
+  const [powerCapPct, setPowerCapPct] = useState(85);
+
+  const selectedCourse =
+    courses.find((c) => c.id === selectedCourseId) ?? courses[0];
+
+  const courseLiveState = useMemo(
+    () => getCourseStateAtDistance(selectedCourse, distanceMiles),
+    [selectedCourse, distanceMiles]
+  );
+
+  // Compute terrain-adjusted ERG target watts when IMLP Course is in ERG mode:
+  // Base = FTP * Target Race IF, scales up on climbs (capped at Climb Cap), eases on descents
+  const courseErgWatts = useMemo(() => {
+    const baseW = ftp * targetRaceIf;
+    const capW = (ftp * powerCapPct) / 100;
+    const minDescentW = ftp * 0.55;
+    const grade = courseLiveState.currentGradePercent;
+    if (grade > 0) {
+      return Math.round(Math.min(capW, baseW + grade * (ftp * 0.03)));
+    }
+    if (grade < -1) {
+      return Math.round(Math.max(minDescentW, baseW + grade * (ftp * 0.025)));
+    }
+    return Math.round(baseW);
+  }, [ftp, targetRaceIf, powerCapPct, courseLiveState.currentGradePercent]);
+
+  // Turn off Course Sim automatically if an ERG workout starts or trainer disconnects
+  useEffect(() => {
+    if (activeWorkout || status.mode === 'disconnected') {
+      setCourseSimActive(false);
+    }
+  }, [activeWorkout, status.mode]);
+
+  // Sync Course Sim state (grade for elevation/SIM or target watts for ERG) into telemetry engine
+  useEffect(() => {
+    setCourseControlState(
+      courseSimActive,
+      courseControlMode,
+      courseLiveState.currentGradePercent,
+      courseErgWatts
+    );
+  }, [
+    courseSimActive,
+    courseControlMode,
+    courseLiveState.currentGradePercent,
+    courseErgWatts,
+    setCourseControlState,
+  ]);
+
+  const powerCapWatts = Math.round((ftp * powerCapPct) / 100);
+  const isOverPowerCap =
+    courseSimActive && analytics.power3s !== null && analytics.power3s > powerCapWatts;
+
   const timestamps = useMemo(() => samples.map((s) => s.timestamp), [samples]);
   const powerVals = useMemo(() => samples.map((s) => s.power), [samples]);
   const cadenceVals = useMemo(() => samples.map((s) => s.cadence), [samples]);
@@ -133,6 +216,16 @@ export function App() {
             <span className="brand-title">Victory Telemetry</span>
           </div>
 
+          <button
+            type="button"
+            className={showImlp ? 'btn-primary' : 'btn-secondary'}
+            onClick={() => setShowImlp((v) => !v)}
+            title="Toggle Ironman course sim (Lake Placid & Ottawa), 32-week plan, pacing & fueling"
+          >
+            <Mountain size={14} />
+            <span>{showImlp ? 'Hide Race' : 'Ironman Race'}</span>
+          </button>
+
           <div className={`status-pill status-${status.mode}`}>
             <span className="status-dot" />
             <span>
@@ -147,7 +240,7 @@ export function App() {
             )}
           </div>
 
-          {status.hrDeviceName && status.mode === 'ble' && (
+          {status.hrDeviceName && (
             <div className="status-pill status-hr">
               <Heart size={12} />
               <span>{status.hrDeviceName}</span>
@@ -178,35 +271,51 @@ export function App() {
             ))}
           </div>
 
-          {/* Session Recording */}
-          {!isRecording ? (
-            <button
-              type="button"
-              className="btn-record"
-              onClick={startSession}
-              disabled={!isConnected}
-              title={
-                isConnected
-                  ? 'Start tracking a workout session'
-                  : 'Connect trainer or start Simulator first'
-              }
+          {/* Session Recording & Export Format (.FIT / .TCX / .CSV) */}
+          <div className="session-export-group">
+            {!isRecording ? (
+              <button
+                type="button"
+                className="btn-record"
+                onClick={startSession}
+                disabled={!isConnected}
+                title={
+                  isConnected
+                    ? 'Start tracking a workout session'
+                    : 'Connect trainer or start Simulator first'
+                }
+              >
+                <Circle size={12} fill="currentColor" />
+                <span>Start Session</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn-recording"
+                onClick={() => {
+                  setCourseSimActive(false);
+                  completeSession();
+                }}
+                title={`Complete workout and download .${exportFormat.toUpperCase()}`}
+              >
+                <span className="rec-dot" />
+                <span className="mono">{formatDuration(sessionElapsedSec)}</span>
+                <Download size={13} />
+                <span>Complete</span>
+              </button>
+            )}
+            <select
+              className="export-format-select"
+              value={exportFormat}
+              onChange={(e) => setExportFormat(e.target.value as ExportFormat)}
+              aria-label="Workout export file format"
+              title="Export format on Complete (.FIT & .TCX upload directly to Strava, Garmin & Intervals.icu)"
             >
-              <Circle size={12} fill="currentColor" />
-              <span>Start Session</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn-recording"
-              onClick={completeSession}
-              title="Complete workout and download CSV"
-            >
-              <span className="rec-dot" />
-              <span className="mono">{formatDuration(sessionElapsedSec)}</span>
-              <Download size={13} />
-              <span>Complete</span>
-            </button>
-          )}
+              <option value="fit">.FIT</option>
+              <option value="tcx">.TCX</option>
+              <option value="csv">.CSV</option>
+            </select>
+          </div>
 
           {/* Stream Pause / Clear */}
           <button
@@ -231,6 +340,19 @@ export function App() {
           </button>
 
           {/* Device Actions */}
+          {(!status.hrDeviceName || status.hrDeviceName.includes('(Simulated)')) && (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={connectBleHeartRate}
+              disabled={!bleSupported}
+              title="Pair Garmin Fenix watch (Broadcast HR mode) or BLE Heart Rate strap"
+            >
+              <Heart size={14} />
+              <span>+ HR / Watch</span>
+            </button>
+          )}
+
           {status.shifterNames.length < 2 && (
             <button
               type="button"
@@ -276,29 +398,34 @@ export function App() {
               </button>
             </>
           ) : (
-            <>
-              {status.mode === 'ble' && !status.hrDeviceName && (
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={connectBleHeartRate}
-                >
-                  <Heart size={14} />
-                  <span>+ HR Strap</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn-danger"
-                onClick={disconnect}
-              >
-                <BluetoothOff size={14} />
-                <span>Disconnect</span>
-              </button>
-            </>
+            <button
+              type="button"
+              className="btn-danger"
+              onClick={disconnect}
+            >
+              <BluetoothOff size={14} />
+              <span>Disconnect</span>
+            </button>
           )}
+
+          <button
+            type="button"
+            className="btn-ghost btn-icon"
+            onClick={() => helpDialogRef.current?.showModal()}
+            aria-label="Open help and controller guide"
+            title="How everything works & Zwift controller shortcuts"
+          >
+            <HelpCircle size={15} />
+          </button>
         </div>
       </header>
+
+      {cockpitToast && (
+        <div className="cockpit-toast" role="status" aria-live="polite">
+          <Gamepad2 size={14} />
+          <span>{cockpitToast}</span>
+        </div>
+      )}
 
       {status.error && (
         <div className="error-banner" role="alert">
@@ -308,8 +435,9 @@ export function App() {
 
       {/* Main Grafana Dashboard Grid */}
       <main className="dashboard">
-        {/* Workout Presets Bar */}
-        <section className="grafana-panel workout-panel">
+        {/* Top Controls Row: Workout Presets + Compact Gear Control */}
+        <div className="top-controls-row">
+          <section className="grafana-panel workout-panel">
           <div className="workout-top">
             <div className="workout-controls">
               <span className="shifter-label">WORKOUT</span>
@@ -320,11 +448,20 @@ export function App() {
                 disabled={!!activeWorkout}
                 aria-label="Select workout preset"
               >
-                {WORKOUT_PRESETS.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.name} ({w.totalMinutes}m • {w.difficulty} • {w.tempo})
-                  </option>
-                ))}
+                <optgroup label="IMLP 5-Hr Goal Workouts">
+                  {WORKOUT_PRESETS.filter((w) => w.category === 'imlp').map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name} ({w.totalMinutes}m • {w.difficulty} • {w.tempo})
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="General Workouts">
+                  {WORKOUT_PRESETS.filter((w) => w.category === 'general').map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name} ({w.totalMinutes}m • {w.difficulty} • {w.tempo})
+                    </option>
+                  ))}
+                </optgroup>
               </select>
 
               <label className="ftp-field">
@@ -373,16 +510,60 @@ export function App() {
               )}
             </div>
 
-            {activeWorkout && workoutInfo && (
+            {activeWorkout && workoutInfo ? (
               <div className="workout-live">
                 <span className="workout-interval-name">{workoutInfo.interval.name}</span>
                 <span className="workout-target">
-                  Target: <strong>{workoutInfo.targetWatts} W</strong>
+                  Target:{' '}
+                  <strong>{Math.max(30, workoutInfo.targetWatts + ergBiasWatts)} W</strong>
+                  {ergBiasWatts !== 0 && (
+                    <span className="erg-bias-tag">
+                      ({ergBiasWatts > 0 ? `+${ergBiasWatts}` : ergBiasWatts}W)
+                    </span>
+                  )}
                 </span>
+                <div className="erg-nudge-group">
+                  <button
+                    type="button"
+                    className="btn-ghost btn-mini"
+                    onClick={() => nudgeErgBias(-5)}
+                    title="Nudge ERG -5 W (Zwift D-Pad Down)"
+                  >
+                    -5W
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-mini"
+                    onClick={() => nudgeErgBias(5)}
+                    title="Nudge ERG +5 W (Zwift D-Pad Up)"
+                  >
+                    +5W
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-mini"
+                    onClick={() => extendWorkoutInterval(60)}
+                    title="Extend current interval +60s (Zwift D-Pad Left)"
+                  >
+                    +1m
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-mini"
+                    onClick={skipWorkoutInterval}
+                    title="Skip to next interval (Zwift D-Pad Right)"
+                  >
+                    <SkipForward size={11} />
+                  </button>
+                </div>
                 <span className="workout-timer mono">
                   {formatDuration(workoutInfo.intervalRemainingSec)} left
                 </span>
               </div>
+            ) : (
+              displayWorkout.coachNote && (
+                <span className="workout-coach-note">{displayWorkout.coachNote}</span>
+              )
             )}
           </div>
 
@@ -415,54 +596,54 @@ export function App() {
           </div>
         </section>
 
-        {/* Virtual Shifting Bar */}
-        <section className="grafana-panel shifter-panel">
-          <div className="shifter-left">
-            <span className="shifter-label">GEAR</span>
-            <div className="shifter-readout">
-              <span className="shifter-gear-num">{virtualGear}</span>
-              <span className="shifter-gear-max">/ 24</span>
+          {/* Compact Virtual Shifting Control */}
+          <section className="grafana-panel shifter-panel">
+            <div className="shifter-top">
+              <span className="shifter-label">GEAR</span>
+              <div className="shifter-readout">
+                <span className="shifter-gear-num">{virtualGear}</span>
+                <span className="shifter-gear-max">/ 24</span>
+              </div>
+              <div className="shifter-controls">
+                <button
+                  type="button"
+                  className="btn-secondary btn-icon"
+                  onClick={shiftDown}
+                  disabled={virtualGear <= 1}
+                  title="Shift Down"
+                >
+                  <ChevronDown size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary btn-icon"
+                  onClick={shiftUp}
+                  disabled={virtualGear >= 24}
+                  title="Shift Up"
+                >
+                  <ChevronUp size={14} />
+                </button>
+              </div>
             </div>
-          </div>
 
-          <div className="shifter-cassette" aria-label={`Virtual gear ${virtualGear} of 24`}>
-            {Array.from({ length: 24 }, (_, i) => {
-              const g = i + 1;
-              return (
-                <div
-                  key={g}
-                  className={`cassette-bar ${g === virtualGear ? 'active' : g < virtualGear ? 'filled' : ''}`}
-                  style={{ height: `${28 + (g / 24) * 72}%` }}
-                />
-              );
-            })}
-          </div>
-
-          <div className="shifter-controls">
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={shiftDown}
-              disabled={virtualGear <= 1}
-              title="Shift Down"
-            >
-              <ChevronDown size={15} />
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={shiftUp}
-              disabled={virtualGear >= 24}
-              title="Shift Up"
-            >
-              <ChevronUp size={15} />
-            </button>
-          </div>
-        </section>
+            <div className="shifter-cassette" aria-label={`Virtual gear ${virtualGear} of 24`}>
+              {Array.from({ length: 24 }, (_, i) => {
+                const g = i + 1;
+                return (
+                  <div
+                    key={g}
+                    className={`cassette-bar ${g === virtualGear ? 'active' : g < virtualGear ? 'filled' : ''}`}
+                    style={{ height: `${28 + (g / 24) * 72}%` }}
+                  />
+                );
+              })}
+            </div>
+          </section>
+        </div>
 
         {/* Row 1: KPI Stat Panels */}
         <section className="stat-grid">
-          <div className="grafana-panel stat-panel">
+          <div className={`grafana-panel stat-panel ${isOverPowerCap ? 'panel-alert' : ''}`}>
             <div className="panel-header">
               <div className="panel-title">
                 <span className="panel-icon" style={{ color: '#ff9830' }}>
@@ -602,6 +783,59 @@ export function App() {
           </div>
         </section>
 
+        {/* Collapsible IMLP Race Section right below live KPI metrics */}
+        {showImlp && (
+          <ImlpRaceTab
+            courses={courses}
+            selectedCourseId={selectedCourseId}
+            onSelectCourse={setSelectedCourseId}
+            onImportCourse={(course) => {
+              setCourses((prev) => [...prev, course]);
+              setSelectedCourseId(course.id);
+            }}
+            courseSimActive={courseSimActive}
+            courseControlMode={courseControlMode}
+            onChangeCourseControlMode={setCourseControlMode}
+            courseErgWatts={
+              courseErgWatts !== null ? Math.max(30, courseErgWatts + ergBiasWatts) : null
+            }
+            onStartCourseSim={() => {
+              stopWorkout();
+              startSession();
+              setCourseSimActive(true);
+            }}
+            onStopCourseSim={() => {
+              setCourseSimActive(false);
+            }}
+            isConnected={isConnected}
+            distanceMiles={distanceMiles}
+            speedMph={speedMph}
+            ftp={ftp}
+            weightKg={weightKg}
+            analytics={analytics}
+            targetRaceIf={targetRaceIf}
+            onChangeTargetRaceIf={setTargetRaceIf}
+            powerCapPct={powerCapPct}
+            onChangePowerCapPct={setPowerCapPct}
+            sessionElapsedSec={sessionElapsedSec}
+            totalCarbsG={totalCarbsG}
+            totalBottles={totalBottles}
+            onLogCarbs={logCarbs}
+            onLogBottle={logBottle}
+            onResetFueling={resetFueling}
+            onLoadPlannedWorkout={(workoutId) => {
+              setCourseSimActive(false);
+              setSelectedWorkoutId(workoutId);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onLoadPlannedCourse={(courseId, mode) => {
+              stopWorkout();
+              setSelectedCourseId(courseId);
+              setCourseControlMode(mode);
+            }}
+          />
+        )}
+
         {/* Row 2: Training Load, Time-in-Zone, Peak Power Curve */}
         <AnalyticsPanels analytics={analytics} weightKg={weightKg} />
 
@@ -722,6 +956,7 @@ export function App() {
           />
         </section>
       </main>
+      <HelpDialog dialogRef={helpDialogRef} />
     </div>
   );
 }

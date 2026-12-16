@@ -82,12 +82,23 @@ export class BleTrainerManager {
         const rangeChar = await ftms.getCharacteristic(FTMS_RESISTANCE_RANGE);
         const rangeVal = await rangeChar.readValue();
         if (rangeVal.byteLength >= 4) {
-          // FTMS spec: sint16 min, sint16 max, uint16 increment (in 0.1 units)
+          // FTMS spec: sint16 min, sint16 max, uint16 increment (in 0.1 units).
+          // Note: FTMS 0x04 takes a 1-byte uint8 (0..255). Some trainers report 0..1000 (inc 10)
+          // meaning 0..100 integer steps, while others report 0..100 or 0..200 directly.
           const minRaw = rangeVal.getInt16(0, true);
           const maxRaw = rangeVal.getInt16(2, true);
+          const incRaw = rangeVal.byteLength >= 6 ? rangeVal.getUint16(4, true) : 1;
           if (maxRaw > minRaw) {
-            this.resistanceMin = Math.max(0, minRaw);
-            this.resistanceMax = Math.min(255, maxRaw);
+            if (maxRaw > 255 && incRaw >= 10) {
+              this.resistanceMin = Math.max(0, Math.round(minRaw / incRaw));
+              this.resistanceMax = Math.min(255, Math.round(maxRaw / incRaw));
+            } else if (maxRaw > 255) {
+              this.resistanceMin = Math.max(0, Math.round(minRaw / 10));
+              this.resistanceMax = Math.min(255, Math.round(maxRaw / 10));
+            } else {
+              this.resistanceMin = Math.max(0, minRaw);
+              this.resistanceMax = Math.min(255, maxRaw);
+            }
           }
         }
       } catch {
@@ -108,6 +119,11 @@ export class BleTrainerManager {
             console.warn(
               `[FTMS] Op 0x${reqOp.toString(16)} failed with result 0x${result.toString(16)}`
             );
+            // 0x05 = Control Not Permitted -> re-request control automatically
+            if (result === 0x05 && reqOp !== 0x00) {
+              void this.reacquireControl();
+              return;
+            }
             // If Set Target Resistance (0x04) is not supported, fall back to SIM Grade (0x11)
             if (reqOp === 0x04 && (result === 0x02 || result === 0x03)) {
               this.useSimFallback = true;
@@ -161,7 +177,14 @@ export class BleTrainerManager {
     }
 
     const device = await navigator.bluetooth.requestDevice({
-      filters: [{ services: [HR_SERVICE] }],
+      filters: [
+        { services: [HR_SERVICE] },
+        { namePrefix: 'fenix' },
+        { namePrefix: 'Fenix' },
+        { namePrefix: 'Garmin' },
+        { namePrefix: 'Forerunner' },
+        { namePrefix: 'epix' },
+      ],
       optionalServices: [HR_SERVICE],
     });
 
@@ -186,6 +209,17 @@ export class BleTrainerManager {
     await hrChar.startNotifications();
 
     return device.name || 'Heart Rate Monitor';
+  }
+
+  private async reacquireControl(): Promise<void> {
+    if (!this.ftmsControlChar) return;
+    try {
+      await this.writeControlRaw(new Uint8Array([0x00]).buffer);
+      await new Promise((r) => setTimeout(r, 100));
+      await this.writeControlRaw(new Uint8Array([0x07]).buffer);
+    } catch {
+      // Ignore if disconnected
+    }
   }
 
   private async writeControlRaw(buf: ArrayBuffer): Promise<void> {
@@ -256,6 +290,26 @@ export class BleTrainerManager {
 
     const gradePercent = (clamped - 5) * 0.5; // Gear 1 = -2.0%, Gear 5 = 0.0%, Gear 24 = +9.5%
     const gradeRaw = Math.round(gradePercent * 100); // FTMS resolution: 0.01% (sint16 LE)
+
+    const buf = new ArrayBuffer(7);
+    const view = new DataView(buf);
+    view.setUint8(0, 0x11); // Set Indoor Bike Simulation Parameters
+    view.setInt16(1, 0, true); // Wind speed: 0 m/s
+    view.setInt16(3, gradeRaw, true); // Grade in 0.01%
+    view.setUint8(5, 40); // Crr = 0.0040
+    view.setUint8(6, 51); // Cw = 0.51 kg/m
+
+    await this.enqueueControlWrite(buf);
+  }
+
+  /**
+   * Set FTMS Indoor Bike Simulation Grade (opcode 0x11) directly
+   * for course simulations (e.g., IMLP loop / GPX elevation profile).
+   */
+  async setSimulationGrade(gradePercent: number): Promise<void> {
+    if (!this.ftmsControlChar) return;
+    const clamped = Math.max(-10, Math.min(15, gradePercent));
+    const gradeRaw = Math.round(clamped * 100); // FTMS resolution: 0.01% (sint16 LE)
 
     const buf = new ArrayBuffer(7);
     const view = new DataView(buf);
