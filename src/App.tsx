@@ -13,6 +13,7 @@ import {
   Heart,
   HelpCircle,
   Mountain,
+  Palette,
   Pause,
   Play,
   Radio,
@@ -42,6 +43,16 @@ const TIME_WINDOWS: { label: string; value: TimeWindowSeconds }[] = [
   { label: 'Last 5m', value: 300 },
   { label: 'Last 15m', value: 900 },
   { label: 'Last 30m', value: 1800 },
+];
+
+type ThemeId = 'grafana' | 'carbon' | 'midnight' | 'nordic' | 'forest';
+
+const THEMES: { id: ThemeId; label: string }[] = [
+  { id: 'grafana', label: 'Grafana' },
+  { id: 'carbon', label: 'Carbon' },
+  { id: 'midnight', label: 'Midnight' },
+  { id: 'nordic', label: 'Nordic' },
+  { id: 'forest', label: 'Forest' },
 ];
 
 function formatDuration(totalSec: number): string {
@@ -143,7 +154,16 @@ export function App() {
   );
 
   const helpDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [theme, setTheme] = useState<ThemeId>(() => {
+    const saved = localStorage.getItem('victory_theme');
+    return THEMES.some((t) => t.id === saved) ? (saved as ThemeId) : 'grafana';
+  });
   const [showImlp, setShowImlp] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem('victory_theme', theme);
+  }, [theme]);
   const [courses, setCourses] = useState<CourseProfile[]>(BUILTIN_COURSES);
   const [selectedCourseId, setSelectedCourseId] = useState<string>(BUILTIN_COURSES[0].id);
   const [courseSimActive, setCourseSimActive] = useState(false);
@@ -444,6 +464,22 @@ export function App() {
               <span>Disconnect</span>
             </button>
           )}
+
+          <label className="theme-picker" title="Switch color theme">
+            <Palette size={13} className="control-icon" />
+            <select
+              className="export-format-select"
+              value={theme}
+              onChange={(e) => setTheme(e.target.value as ThemeId)}
+              aria-label="Color theme"
+            >
+              {THEMES.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+          </label>
 
           <button
             type="button"
