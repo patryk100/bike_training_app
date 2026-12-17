@@ -6,6 +6,8 @@ export interface WorkoutInterval {
   durationSec: number;
   /** Fraction of FTP, e.g. 0.88 = 88% FTP */
   ftpPercent: number;
+  /** Optional explicit wattage (used by Dynamic Ramp FTP Test steps) */
+  fixedWatts?: number;
   targetCadence?: number;
 }
 
@@ -16,6 +18,7 @@ export interface WorkoutPreset {
   difficulty: WorkoutDifficulty;
   tempo: string;
   totalMinutes: number;
+  isFtpTest?: boolean;
   coachNote?: string;
   intervals: WorkoutInterval[];
 }
@@ -32,21 +35,25 @@ export const WORKOUT_PRESETS: WorkoutPreset[] = [
   // === IMLP 5-HOUR GOAL WORKOUTS ===
   {
     id: 'imlp-ftp-test',
-    name: 'IMLP 20m FTP Benchmark',
+    name: 'Dynamic Ramp FTP Test',
     category: 'imlp',
     difficulty: 'Very Hard',
-    tempo: 'Assessment',
-    totalMinutes: 45,
-    coachNote: 'Multiply your 20m peak average watts by 0.95 to update your FTP.',
+    tempo: 'Auto FTP Calc',
+    totalMinutes: 30,
+    isFtpTest: true,
+    coachNote: '5m warmup then +20W every 1m until exhaustion. Click "Finish & Calc FTP" when you cannot hold the step (FTP = 75% of best 1m power).',
     intervals: [
-      { name: 'Warmup', durationSec: 480, ftpPercent: 0.58, targetCadence: 88 },
-      { name: 'Opener 1', durationSec: 60, ftpPercent: 1.1, targetCadence: 98 },
-      { name: 'Spin', durationSec: 60, ftpPercent: 0.52, targetCadence: 85 },
-      { name: 'Opener 2', durationSec: 60, ftpPercent: 1.15, targetCadence: 100 },
-      { name: 'Easy', durationSec: 180, ftpPercent: 0.52, targetCadence: 85 },
-      { name: '5m Blowout', durationSec: 300, ftpPercent: 1.08, targetCadence: 95 },
-      { name: 'Recovery', durationSec: 360, ftpPercent: 0.5, targetCadence: 82 },
-      { name: '20m FTP Test Effort', durationSec: 1200, ftpPercent: 1.05, targetCadence: 92 },
+      { name: 'Warmup', durationSec: 300, ftpPercent: 0.5, fixedWatts: 100, targetCadence: 88 },
+      ...Array.from({ length: 25 }, (_, i) => {
+        const watts = 100 + i * 20;
+        return {
+          name: `Step ${i + 1} (${watts}W)`,
+          durationSec: 60,
+          ftpPercent: Math.min(1.5, watts / 200),
+          fixedWatts: watts,
+          targetCadence: 90,
+        };
+      }),
     ],
   },
   {
@@ -337,7 +344,7 @@ export function getActiveInterval(
       return {
         index: i,
         interval: it,
-        targetWatts: Math.round(it.ftpPercent * ftp),
+        targetWatts: it.fixedWatts ?? Math.round(it.ftpPercent * ftp),
         intervalRemainingSec: Math.max(0, Math.ceil(cursor + it.durationSec - elapsedSec)),
         totalDurationSec,
         totalRemainingSec: Math.max(0, Math.ceil(totalDurationSec - elapsedSec)),
@@ -351,7 +358,7 @@ export function getActiveInterval(
   return {
     index: preset.intervals.length - 1,
     interval: last,
-    targetWatts: Math.round(last.ftpPercent * ftp),
+    targetWatts: last.fixedWatts ?? Math.round(last.ftpPercent * ftp),
     intervalRemainingSec: 0,
     totalDurationSec,
     totalRemainingSec: 0,

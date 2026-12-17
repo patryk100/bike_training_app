@@ -99,6 +99,11 @@ export function useTelemetryStream() {
   const [cockpitToast, setCockpitToast] = useState<string | null>(null);
   const [totalCarbsG, setTotalCarbsG] = useState<number>(0);
   const [totalBottles, setTotalBottles] = useState<number>(0);
+  const [ftpTestResult, setFtpTestResult] = useState<{
+    estimatedFtp: number;
+    peak1mWatts: number;
+    deltaWatts: number;
+  } | null>(null);
 
   const bleRef = useRef<BleTrainerManager | null>(null);
   const simRef = useRef<TelemetrySimulator | null>(null);
@@ -731,6 +736,7 @@ export function useTelemetryStream() {
       courseGradeRef.current = 0;
       ergBiasWattsRef.current = 0;
       setErgBiasWatts(0);
+      setFtpTestResult(null);
       simRef.current?.setSimGrade(0);
       setSelectedWorkoutId(preset.id);
       setActiveWorkout(preset);
@@ -741,6 +747,38 @@ export function useTelemetryStream() {
     },
     [selectedWorkoutId, startSession]
   );
+
+  const finishFtpTest = useCallback(() => {
+    const peak1m =
+      analytics.peaks.best1m ??
+      analytics.peaks.best5s ??
+      (analytics.power3s !== null ? Math.round(analytics.power3s) : 0);
+    const estimatedFtp = Math.max(80, Math.min(500, Math.round(peak1m * 0.75)));
+    setFtpTestResult({
+      estimatedFtp,
+      peak1mWatts: Math.round(peak1m),
+      deltaWatts: estimatedFtp - ftpRef.current,
+    });
+    // Drop into easy spin & stop the ramp
+    setActiveWorkout(null);
+    workoutStartMsRef.current = null;
+    lastErgWattsRef.current = null;
+    controlContextRef.current = 'free';
+    simRef.current?.setErgTarget(null, null);
+    void bleRef.current?.setVirtualGear(4);
+    showToast(`FTP Test Complete: Estimated FTP ${estimatedFtp} W`);
+  }, [analytics.peaks.best1m, analytics.peaks.best5s, analytics.power3s, showToast]);
+
+  const applyFtpTestResult = useCallback(() => {
+    if (!ftpTestResult) return;
+    setFtp(ftpTestResult.estimatedFtp);
+    showToast(`FTP updated to ${ftpTestResult.estimatedFtp} W`);
+    setFtpTestResult(null);
+  }, [ftpTestResult, showToast]);
+
+  const dismissFtpTestResult = useCallback(() => {
+    setFtpTestResult(null);
+  }, []);
 
   const stopWorkout = useCallback(() => {
     setActiveWorkout(null);
@@ -912,6 +950,10 @@ export function useTelemetryStream() {
     activeWorkout,
     workoutElapsedSec,
     workoutInfo,
+    ftpTestResult,
+    finishFtpTest,
+    applyFtpTestResult,
+    dismissFtpTestResult,
     ergBiasWatts,
     nudgeErgBias,
     skipWorkoutInterval,

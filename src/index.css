@@ -141,6 +141,29 @@ body,
   background: rgba(184, 119, 217, 0.12);
 }
 
+.status-mode-erg {
+  color: var(--accent-amber);
+  border-color: rgba(255, 152, 48, 0.42);
+  background: rgba(255, 152, 48, 0.12);
+}
+
+.status-mode-sim {
+  color: #5794f2;
+  border-color: rgba(87, 148, 242, 0.42);
+  background: rgba(87, 148, 242, 0.12);
+}
+
+.zone-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
 /* Top Controls Row */
 .top-controls-row {
   display: flex;
@@ -244,6 +267,44 @@ body,
 .workout-coach-note {
   font-size: 11px;
   color: var(--text-secondary);
+}
+
+.ftp-result-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 4px;
+  background: rgba(115, 191, 105, 0.12);
+  border: 1px solid rgba(115, 191, 105, 0.42);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.ftp-result-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.ftp-result-val {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--accent-green);
+}
+
+.ftp-result-meta {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.ftp-result-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .workout-profile {

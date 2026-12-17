@@ -82,6 +82,10 @@ export function App() {
     activeWorkout,
     workoutElapsedSec,
     workoutInfo,
+    ftpTestResult,
+    finishFtpTest,
+    applyFtpTestResult,
+    dismissFtpTestResult,
     ergBiasWatts,
     nudgeErgBias,
     skipWorkoutInterval,
@@ -198,6 +202,27 @@ export function App() {
   const isOverPowerCap =
     courseSimActive && analytics.power3s !== null && analytics.power3s > powerCapWatts;
 
+  const currentZone = useMemo(() => {
+    const p = analytics.power3s;
+    if (p === null || ftp <= 0) return null;
+    const ratio = p / ftp;
+    if (ratio < 0.55) return { id: 'Z1', label: 'Recovery', color: '#6e7785' };
+    if (ratio < 0.75) return { id: 'Z2', label: 'Endurance', color: '#5794f2' };
+    if (ratio < 0.9) return { id: 'Z3', label: 'Tempo', color: '#73bf69' };
+    if (ratio < 1.05) return { id: 'Z4', label: 'Threshold', color: '#ff9830' };
+    return { id: 'Z5', label: 'VO2 Max', color: '#f2495c' };
+  }, [analytics.power3s, ftp]);
+
+  const trainerModeBadge = useMemo(() => {
+    if (activeWorkout) return { mode: 'ERG' as const, detail: 'Workout' };
+    if (courseSimActive) {
+      return courseControlMode === 'erg'
+        ? { mode: 'ERG' as const, detail: 'Course' }
+        : { mode: 'SIM' as const, detail: 'Course' };
+    }
+    return { mode: 'SIM' as const, detail: 'Free Ride' };
+  }, [activeWorkout, courseSimActive, courseControlMode]);
+
   const timestamps = useMemo(() => samples.map((s) => s.timestamp), [samples]);
   const powerVals = useMemo(() => samples.map((s) => s.power), [samples]);
   const cadenceVals = useMemo(() => samples.map((s) => s.cadence), [samples]);
@@ -238,6 +263,18 @@ export function App() {
             {isConnected && status.hz > 0 && (
               <span className="status-hz">{status.hz.toFixed(1)} Hz</span>
             )}
+          </div>
+
+          <div
+            className={`status-pill status-mode-${trainerModeBadge.mode.toLowerCase()}`}
+            title={
+              trainerModeBadge.mode === 'ERG'
+                ? 'ERG Mode: Trainer holds target watts automatically'
+                : 'SIM Mode: Resistance follows virtual gears or course grade'
+            }
+          >
+            <span>{trainerModeBadge.mode}</span>
+            <span className="status-hz">{trainerModeBadge.detail}</span>
           </div>
 
           {status.hrDeviceName && (
@@ -503,6 +540,15 @@ export function App() {
                   <Play size={13} />
                   <span>Start Workout</span>
                 </button>
+              ) : activeWorkout.isFtpTest ? (
+                <button
+                  type="button"
+                  className="btn-record"
+                  onClick={finishFtpTest}
+                  title="Stop ramp at exhaustion and calculate your estimated FTP"
+                >
+                  <span>Finish &amp; Calc FTP</span>
+                </button>
               ) : (
                 <button type="button" className="btn-danger" onClick={stopWorkout}>
                   <span>Stop Workout</span>
@@ -559,6 +605,11 @@ export function App() {
                 <span className="workout-timer mono">
                   {formatDuration(workoutInfo.intervalRemainingSec)} left
                 </span>
+                {activeWorkout.isFtpTest && analytics.peaks.best1m !== null && (
+                  <span className="workout-target">
+                    Est. FTP: <strong>{Math.round(analytics.peaks.best1m * 0.75)} W</strong>
+                  </span>
+                )}
               </div>
             ) : (
               displayWorkout.coachNote && (
@@ -572,6 +623,7 @@ export function App() {
               const widthPct = (it.durationSec / displayTotalSec) * 100;
               const heightPct = Math.min(100, Math.max(22, (it.ftpPercent / 1.25) * 100));
               const isCurrent = activeWorkout && workoutInfo?.index === idx;
+              const blockWatts = it.fixedWatts ?? Math.round(it.ftpPercent * ftp);
               return (
                 <div
                   key={`${it.name}-${idx}`}
@@ -581,7 +633,7 @@ export function App() {
                     height: `${heightPct}%`,
                     backgroundColor: zoneColor(it.ftpPercent),
                   }}
-                  title={`${it.name}: ${Math.round(it.ftpPercent * ftp)}W (${Math.round(it.durationSec / 60)}m)`}
+                  title={`${it.name}: ${blockWatts}W (${Math.round(it.durationSec / 60)}m)`}
                 />
               );
             })}
@@ -594,6 +646,41 @@ export function App() {
               />
             )}
           </div>
+
+          {ftpTestResult && (
+            <div className="ftp-result-banner" role="status">
+              <div className="ftp-result-info">
+                <strong>FTP Test Complete:</strong>
+                <span className="ftp-result-val mono">{ftpTestResult.estimatedFtp} W</span>
+                <span className="mono">
+                  ({(ftpTestResult.estimatedFtp / weightKg).toFixed(2)} W/kg)
+                </span>
+                <span className="ftp-result-meta">
+                  Peak 1m: {ftpTestResult.peak1mWatts} W •{' '}
+                  {ftpTestResult.deltaWatts >= 0
+                    ? `+${ftpTestResult.deltaWatts} W`
+                    : `${ftpTestResult.deltaWatts} W`}{' '}
+                  vs previous
+                </span>
+              </div>
+              <div className="ftp-result-actions">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={applyFtpTestResult}
+                >
+                  Apply {ftpTestResult.estimatedFtp} W as FTP
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={dismissFtpTestResult}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
           {/* Compact Virtual Shifting Control */}
@@ -651,6 +738,18 @@ export function App() {
                 </span>
                 <span>Power (3s)</span>
               </div>
+              {currentZone && (
+                <span
+                  className="zone-pill"
+                  style={{
+                    color: currentZone.color,
+                    borderColor: `${currentZone.color}66`,
+                    backgroundColor: `${currentZone.color}1a`,
+                  }}
+                >
+                  {currentZone.id} {currentZone.label}
+                </span>
+              )}
             </div>
             <div className="stat-body">
               <div className="stat-value-row">
